@@ -181,10 +181,20 @@ export const chatAttachments = pgTable(
     mimeType: text("mime_type").notNull(),
     sizeBytes: integer("size_bytes").notNull(),
     storageKey: text("storage_key").notNull(),
+    /** Plain text pulled from a PDF or DOCX the first time Grok reads it. */
+    extractedText: text("extracted_text"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index("chat_attachments_message_id_idx").on(table.messageId)],
 );
+
+/** Small key/value store for desk-wide settings (assistant mode, model, prompt, encrypted xAI key). */
+export const appSettings = pgTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedBy: text("updated_by").references(() => users.id, { onDelete: "set null" }),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 export const chatMessagesRelations = relations(chatMessages, ({ one, many }) => ({
   user: one(users, { fields: [chatMessages.userId], references: [users.id] }),
@@ -223,6 +233,7 @@ export const schema = {
   stagedUploads,
   chatMessages,
   chatAttachments,
+  appSettings,
   usersRelations,
   sessionsRelations,
   caseRecordsRelations,
