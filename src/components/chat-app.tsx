@@ -2,13 +2,14 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { FileText, Menu, Paperclip, Send, X } from "lucide-react";
+import { Check, Copy, FileText, Menu, Paperclip, RotateCcw, Send, X } from "lucide-react";
 
 import { AppMenu, useChatUnread } from "@/components/chat-nav";
+import { MarkdownBody } from "@/components/markdown-body";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
-import { api } from "@/lib/client-api";
+import { api, ApiError } from "@/lib/client-api";
 import { CHAT_ASSISTANT_NAME, CHAT_POLL_IDLE_MS, CHAT_POLL_PENDING_MS, CHAT_TYPING_MS, MAX_FILES_PER_MESSAGE } from "@/lib/constants";
 import { stageFiles } from "@/lib/stage-files";
 import { formatBytes, formatWhen, type PublicUser } from "@/lib/types";
@@ -64,6 +65,37 @@ function receipt(message: ChatMessage, all: ChatMessage[]) {
 
 const ACCEPT = ".pdf,.docx,.png,.jpg,.jpeg,.gif,.webp,application/pdf,image/*";
 
+/** A Grok reply can keep running on the server for up to this long after the browser lets go. */
+const GROK_STALE_MS = 5 * 60_000;
+
+type AssistantMode = "grok" | "webhook";
+type ReplyEvent =
+  | { t: "thinking" }
+  | { t: "delta"; v: string }
+  | { t: "done"; message: ChatMessage }
+  | { t: "skipped" }
+  | { t: "error"; error: string; kind: string };
+
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-background hover:text-foreground"
+      onClick={() => {
+        void navigator.clipboard?.writeText(text).then(() => {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1500);
+        });
+      }}
+      aria-label="Copy reply"
+    >
+      {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
+      {copied ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
 export function ChatApp({ user, csrfToken }: { user: PublicUser; csrfToken: string }) {
   const router = useRouter();
   const unread = useChatUnread();
@@ -85,6 +117,12 @@ export function ChatApp({ user, csrfToken }: { user: PublicUser; csrfToken: stri
   const waitingRef = useRef(false);
   const sendingRef = useRef(0);
   const pollTimer = useRef(0);
+  const [assistant, setAssistant] = useState<AssistantMode>("webhook");
+  const [streamText, setStreamText] = useState<string | null>(null);
+  const [thinking, setThinking] = useState(false);
+  const [replyError, setReplyError] = useState("");
+  const streamingRef = useRef(false);
+  const replyAgain = useRef(false);
 
   function rememberCursor(list: ChatMessage[]) {
     const lastServer = [...list].reverse().find((message) => !message.local);
@@ -94,7 +132,10 @@ export function ChatApp({ user, csrfToken }: { user: PublicUser; csrfToken: stri
   async function load(initial = false) {
     const params = new URLSearchParams({ markRead: "1" });
     if (!initial && cursor.current) params.set("cursor", cursor.current);
-    const data = await api<{ messages: ChatMessage[]; waiting: boolean }>(`/api/chat?${params.toString()}`);
+    const data = await api<{ messages: ChatMessage[]; waiting: boolean; assistant?: AssistantMode }>(
+      `/api/chat?${params.toString()}`,
+    );
+    if (data.assistant) setAssistant(data.assistant);
     let nextWaiting = data.waiting;
     setMessages((current) => {
       const next = initial ? mergeMessages(current.filter((message) => message.local), data.messages) : mergeMessages(current, data.messages);
@@ -141,17 +182,21 @@ export function ChatApp({ user, csrfToken }: { user: PublicUser; csrfToken: stri
 
   useEffect(() => {
     if (stickToBottom.current) bottom.current?.scrollIntoView({ block: "end" });
-  }, [messages, waiting]);
+  }, [messages, waiting, streamText]);
 
   const lastMessage = messages[messages.length - 1];
   const waitingSince = lastMessage?.role === "member" ? new Date(lastMessage.createdAt).getTime() : null;
 
   useEffect(() => {
     if (waitingSince == null) return;
-    const remaining = CHAT_TYPING_MS - (Date.now() - waitingSince);
-    if (remaining <= 0) return;
-    const timer = window.setTimeout(() => setClock(Date.now()), remaining);
-    return () => window.clearTimeout(timer);
+    const elapsed = Date.now() - waitingSince;
+    const next = [CHAT_TYPING_MS, GROK_STALE_MS].map((at) => at - elapsed).filter((ms) => ms > 0);
+    const timers = next.map((ms) => window.setTimeout(() => setClock(Date.now()), ms + 50));
+    const now = window.setTimeout(() => setClock(Date.now()), 0);
+    return () => {
+      window.clearTimeout(now);
+      timers.forEach((timer) => window.clearTimeout(timer));
+    };
   }, [waitingSince]);
 
   async function logout() {
@@ -176,6 +221,89 @@ export function ChatApp({ user, csrfToken }: { user: PublicUser; csrfToken: stri
       setError(`Attach up to ${MAX_FILES_PER_MESSAGE} files per message. Send these, then attach the rest.`);
     } else {
       setError("");
+    }
+  }
+
+  async function streamReply() {
+    if (streamingRef.current) {
+      replyAgain.current = true;
+      return;
+    }
+    streamingRef.current = true;
+    replyAgain.current = false;
+    setReplyError("");
+    setThinking(false);
+    setStreamText("");
+    let finished = false;
+    let failed = false;
+    try {
+      const response = await fetch("/api/chat/reply", {
+        method: "POST",
+        headers: { "x-csrf-token": csrfToken },
+        credentials: "same-origin",
+      });
+      if (!response.ok || !response.body) {
+        const data = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new ApiError(response.status, data.error ?? "Could not get a reply.");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newline: number;
+        while ((newline = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, newline).trim();
+          buffer = buffer.slice(newline + 1);
+          if (!line) continue;
+          let event: ReplyEvent;
+          try {
+            event = JSON.parse(line) as ReplyEvent;
+          } catch {
+            continue;
+          }
+          if (event.t === "thinking") setThinking(true);
+          else if (event.t === "delta") {
+            setThinking(false);
+            setStreamText((current) => (current ?? "") + event.v);
+          } else if (event.t === "done") {
+            finished = true;
+            stickToBottom.current = true;
+            setMessages((current) => {
+              const next = mergeMessages(current, [event.message]);
+              rememberCursor(next);
+              return next;
+            });
+            waitingRef.current = false;
+            setWaiting(false);
+          } else if (event.t === "skipped") {
+            finished = true;
+          } else if (event.t === "error") {
+            finished = true;
+            failed = true;
+            setReplyError(event.error);
+          }
+        }
+      }
+      if (!finished) failed = true;
+      if (!finished) setReplyError("The connection dropped before the reply finished. It may still appear in a moment; otherwise press Retry.");
+    } catch (caught) {
+      failed = true;
+      setReplyError(caught instanceof Error ? caught.message : "Could not get a reply.");
+    } finally {
+      streamingRef.current = false;
+      setStreamText(null);
+      setThinking(false);
+      const again = replyAgain.current && !failed;
+      replyAgain.current = false;
+      // A message sent while Grok was still answering gets its own reply next.
+      void load(false)
+        .catch(() => undefined)
+        .then(() => {
+          if (again) void streamReply();
+        });
     }
   }
 
@@ -214,7 +342,7 @@ export function ChatApp({ user, csrfToken }: { user: PublicUser; csrfToken: stri
             setUploadNote(current ? `Uploading ${done + 1} of ${total}: ${current}` : ""),
           )
         : [];
-      const result = await api<{ message: ChatMessage; waiting: boolean }>("/api/chat", {
+      const result = await api<{ message: ChatMessage; waiting: boolean; assistant?: AssistantMode }>("/api/chat", {
         method: "POST",
         csrf: csrfToken,
         body: { body: text, uploadIds },
@@ -228,6 +356,8 @@ export function ChatApp({ user, csrfToken }: { user: PublicUser; csrfToken: stri
       });
       setWaiting(true);
       waitingRef.current = true;
+      if (result.assistant) setAssistant(result.assistant);
+      if (result.assistant === "grok") void streamReply();
     } catch (caught) {
       setMessages((current) => {
         const next = current.filter((item) => item.id !== tempId);
@@ -277,7 +407,7 @@ export function ChatApp({ user, csrfToken }: { user: PublicUser; csrfToken: stri
             <div className="m-auto max-w-md py-16 text-center">
               <h2 className="font-serif text-3xl">Chat with {CHAT_ASSISTANT_NAME}</h2>
               <p className="mt-2 text-base leading-7 text-muted-foreground">
-                A private thread, separate from your cases. Only you can see it.
+                Ask for a legal notice, agreement, petition, application or affidavit. Attach PDFs, Word files or photos of documents for context. Only you can see this thread.
               </p>
             </div>
           ) : (
@@ -302,7 +432,16 @@ export function ChatApp({ user, csrfToken }: { user: PublicUser; csrfToken: stri
                       </span>
                     </header>
                     {message.body ? (
-                      <p className="mt-1 text-[15px] leading-7 whitespace-pre-wrap">{message.body}</p>
+                      mine ? (
+                        <p className="mt-1 text-[15px] leading-7 whitespace-pre-wrap">{message.body}</p>
+                      ) : (
+                        <div className="mt-1">
+                          <MarkdownBody text={message.body} />
+                          <div className="mt-2 flex justify-end">
+                            <CopyButton text={message.body} />
+                          </div>
+                        </div>
+                      )
                     ) : null}
                     {message.attachments.length > 0 ? (
                       <ul className="mt-2 flex flex-col gap-1">
@@ -334,12 +473,44 @@ export function ChatApp({ user, csrfToken }: { user: PublicUser; csrfToken: stri
               );
             })
           )}
-          {waitingSince != null ? (
-            <p className="text-sm text-muted-foreground" role="status">
-              {clock - waitingSince < CHAT_TYPING_MS
-                ? `${CHAT_ASSISTANT_NAME} is typing...`
-                : `${CHAT_ASSISTANT_NAME} will reply shortly`}
-            </p>
+          {streamText !== null && waitingSince != null ? (
+            <article className="flex justify-start" aria-live="polite">
+              <div className="max-w-[85%] rounded-2xl rounded-bl-md border border-[#e7c7be] bg-[#fff8f5] px-4 py-3">
+                <p className="text-xs font-semibold text-primary">{CHAT_ASSISTANT_NAME}</p>
+                {streamText ? (
+                  <div className="mt-1">
+                    <MarkdownBody text={streamText} />
+                  </div>
+                ) : (
+                  <p className="mt-1 text-sm text-muted-foreground">{thinking ? "Thinking through the matter…" : "Reading your message…"}</p>
+                )}
+              </div>
+            </article>
+          ) : null}
+          {replyError && waitingSince != null && streamText === null ? (
+            <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              <span className="min-w-0 flex-1">{replyError}</span>
+              <Button type="button" size="sm" variant="outline" onClick={() => void streamReply()}>
+                <RotateCcw />
+                Retry
+              </Button>
+            </div>
+          ) : waitingSince != null && streamText === null ? (
+            assistant === "grok" && clock - waitingSince >= GROK_STALE_MS ? (
+              <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground" role="status">
+                <span>No reply yet.</span>
+                <Button type="button" size="sm" variant="outline" onClick={() => void streamReply()}>
+                  <RotateCcw />
+                  Get a reply
+                </Button>
+              </div>
+            ) : (
+              <p className="text-sm text-muted-foreground" role="status">
+                {clock - waitingSince < CHAT_TYPING_MS
+                  ? `${CHAT_ASSISTANT_NAME} is typing...`
+                  : `${CHAT_ASSISTANT_NAME} will reply shortly`}
+              </p>
+            )
           ) : null}
           <div ref={bottom} />
         </div>
