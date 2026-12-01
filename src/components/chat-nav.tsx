@@ -45,7 +45,7 @@ export function AppMenu({
 }: {
   role: Role;
   unread: number;
-  active: "chat" | "admin";
+  active: "chat" | "admin" | "assistant";
   onLogout: () => void;
   onNavigate?: () => void;
 }) {
@@ -78,7 +78,17 @@ export function AppMenu({
             className={`${item} ${active === "admin" ? current : ""}`}
             aria-current={active === "admin" ? "page" : undefined}
           >
-            Admin
+            People
+          </Link>
+        ) : null}
+        {role === "ADMIN" ? (
+          <Link
+            href="/admin/assistant"
+            onClick={onNavigate}
+            className={`${item} ${active === "assistant" ? current : ""}`}
+            aria-current={active === "assistant" ? "page" : undefined}
+          >
+            Assistant settings
           </Link>
         ) : null}
       </nav>

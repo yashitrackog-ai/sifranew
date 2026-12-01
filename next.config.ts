@@ -8,7 +8,7 @@ const contentSecurityPolicy = isProd
 
 const nextConfig: NextConfig = {
   cacheComponents: false,
-  serverExternalPackages: ["@electric-sql/pglite", "bcryptjs", "pg"],
+  serverExternalPackages: ["@electric-sql/pglite", "bcryptjs", "pg", "unpdf", "mammoth"],
   experimental: {
     proxyClientMaxBodySize: "30mb",
     serverActions: {
@@ -39,6 +39,7 @@ const nextConfig: NextConfig = {
       { source: "/api/:path*", headers: [{ key: "Cache-Control", value: "no-store" }] },
       { source: "/desk", headers: [{ key: "Cache-Control", value: "no-store" }] },
       { source: "/admin", headers: [{ key: "Cache-Control", value: "no-store" }] },
+      { source: "/admin/:path*", headers: [{ key: "Cache-Control", value: "no-store" }] },
     ];
   },
 };
