@@ -105,3 +105,15 @@ export const uploadGrantSchema = z.object({
   mimeType: z.string().min(1).max(200),
   sizeBytes: z.number().int().positive().max(25 * 1024 * 1024),
 });
+
+export const assistantSettingsSchema = z.object({
+  apiKey: z.string().max(400, "That key is too long.").nullable().optional(),
+  model: z.string().max(80, "Choose a valid model name.").nullable().optional(),
+  systemPrompt: z.string().max(30_000, "Keep the instructions under 30,000 characters.").nullable().optional(),
+  mode: z.enum(["grok", "webhook"]).optional(),
+});
+
+export const assistantTestSchema = z.object({
+  apiKey: z.string().max(400, "That key is too long.").optional(),
+  model: z.string().max(80, "Choose a valid model name.").optional(),
+});

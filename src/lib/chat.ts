@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { and, asc, desc, eq, gt, gte, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, lt, lte, or, sql } from "drizzle-orm";
 
 import type { AppDatabase } from "@/db";
 import { chatAttachments, chatMessages, loginAttempts, stagedUploads, users } from "@/db/schema";
@@ -70,10 +70,10 @@ async function filesByMessage(db: AppDatabase, rows: ChatRow[]) {
   return grouped;
 }
 
-async function assertChatRate(db: AppDatabase, userId: string, kind: "get" | "post") {
+export async function assertChatRate(db: AppDatabase, userId: string, kind: "get" | "post" | "reply") {
   const bucket = hmacBucket(`chat-${kind}:${userId}`);
   const since = new Date(Date.now() - CHAT_RATE_WINDOW_MS);
-  const limit = kind === "post" ? CHAT_POST_LIMIT : CHAT_GET_LIMIT;
+  const limit = kind === "get" ? CHAT_GET_LIMIT : CHAT_POST_LIMIT;
   const [row] = await db
     .select({ count: sql<number>`count(*)::int` })
     .from(loginAttempts)
@@ -81,7 +81,7 @@ async function assertChatRate(db: AppDatabase, userId: string, kind: "get" | "po
   if (Number(row?.count ?? 0) >= limit) {
     throw new HttpError(
       429,
-      kind === "post"
+      kind !== "get"
         ? "Too many messages. Wait a moment and try again."
         : "Too many requests. Wait a moment and try again.",
     );
@@ -167,11 +167,11 @@ export async function listOwnChat(
   };
 }
 
-function cleanChatBody(value: string, allowEmpty: boolean) {
+function cleanChatBody(value: string, allowEmpty: boolean, maxLength = 20_000) {
   const text = value.replace(/\u0000/g, "").trim();
   if (!text && allowEmpty) return "";
-  if (text.length < 1 || text.length > 20_000) {
-    throw new HttpError(400, "Write a message up to 20,000 characters, or attach a file.");
+  if (text.length < 1 || text.length > maxLength) {
+    throw new HttpError(400, `Write a message up to ${maxLength.toLocaleString("en-US")} characters, or attach a file.`);
   }
   return text;
 }
@@ -320,6 +320,9 @@ export async function postSifraChat(
   input: {
     body: string;
     files?: StoredFile[];
+    /** Only member messages sent at or before this time are marked answered. */
+    answeredUpTo?: Date;
+    maxLength?: number;
   },
 ) {
   const files = input.files ?? [];
@@ -328,7 +331,7 @@ export async function postSifraChat(
   }
   const [user] = await db.select({ id: users.id }).from(users).where(eq(users.id, userId)).limit(1);
   if (!user) throw new HttpError(404, "Account not found.");
-  const body = cleanChatBody(input.body, files.length > 0);
+  const body = cleanChatBody(input.body, files.length > 0, input.maxLength);
   const id = randomUUID();
   const now = new Date();
   await db.transaction(async (tx) => {
@@ -358,7 +361,12 @@ export async function postSifraChat(
       .update(chatMessages)
       .set({ readBySifra: true })
       .where(
-        and(eq(chatMessages.userId, userId), eq(chatMessages.role, "member"), eq(chatMessages.readBySifra, false)),
+        and(
+          eq(chatMessages.userId, userId),
+          eq(chatMessages.role, "member"),
+          eq(chatMessages.readBySifra, false),
+          ...(input.answeredUpTo ? [lte(chatMessages.createdAt, input.answeredUpTo)] : []),
+        ),
       );
   });
   return { messageId: id };
