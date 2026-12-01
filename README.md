@@ -1,6 +1,6 @@
 # XENIUM Platform
 
-Private filing desk for a small team. A member signs in, starts a case (name, party, court, instructions, and attachments), and sifra — an external agent, not a person in the browser — returns the draft in the same thread. There is no email and no public signup.
+Private legal drafting desk for a small team. A member signs in and chats with **OG sir**, a drafting assistant tuned for Indian law: legal notices, agreements, petitions, applications, and affidavits. Replies come from **Grok** (xAI) using any xAI account's API key, streamed into the chat, or from **sifra**, an external agent that answers through the bot API. There is no email and no public signup.
 
 Accounts are created by an administrator. Each member sees only their own cases, messages, and files. The administrator manages accounts and does not see case contents.
 
@@ -38,6 +38,7 @@ Copy `.env.example` to `.env.local`.
 | `SIFRA_API_KEY` | To call the bot API | Bearer token for sifra. Also signs 15-minute attachment download URLs. |
 | `ADMIN_SETUP_TOKEN` | To create the first admin over HTTP | Checked once. After an admin exists the setup route returns 410. |
 | `BLOB_READ_WRITE_TOKEN` | On Vercel | Private Vercel Blob store. Browser uploads go directly to Blob, so files can be up to 25 MB despite the 4.5 MB function body limit. |
+| `XAI_API_KEY` | No | Fallback xAI key for Grok. A key saved in **Assistant settings** takes priority. |
 | `SIFRA_WEBHOOK_URL` | No | Optional POST when a member submits, revises, or sends a chat message. |
 | `SIFRA_WEBHOOK_SECRET` | No | Sent as `X-Sifra-Webhook-Secret` when the URL is set. |
 | `SIFRA_WEBHOOK_AUTHORIZATION` | No | Sent verbatim as the `Authorization` header on that POST. |
@@ -75,12 +76,12 @@ Login IDs are trimmed, stored in lowercase, and may be an email address. They ar
 
 ## Deploy on Vercel
 
-This environment does not have a Vercel login, so the repo is deploy-ready and not yet deployed. From a machine that is logged in (`npx vercel login`):
+From a machine that is logged in (`npx vercel login`), or by importing the GitHub repo in the Vercel dashboard:
 
 1. Import the project in Vercel, or run `npx vercel --prod`.
 2. In the Vercel project, open **Storage** / Marketplace and add **Neon** (or Vercel Postgres). Accept the `DATABASE_URL` environment variable. Use the pooled connection string if Neon offers both.
 3. Add **Blob** from the Marketplace and accept `BLOB_READ_WRITE_TOKEN`. The store must allow private blobs.
-4. Set `SESSION_SECRET`, `SIFRA_API_KEY`, and `ADMIN_SETUP_TOKEN`. Optionally set `SIFRA_WEBHOOK_URL`, `SIFRA_WEBHOOK_SECRET`, and `SIFRA_WEBHOOK_AUTHORIZATION`.
+4. Set `SESSION_SECRET`, `SIFRA_API_KEY`, and `ADMIN_SETUP_TOKEN`. Optionally set `XAI_API_KEY`, `SIFRA_WEBHOOK_URL`, `SIFRA_WEBHOOK_SECRET`, and `SIFRA_WEBHOOK_AUTHORIZATION`.
 5. Deploy. `vercel.json` runs `npm run db:migrate` before `next build`, which applies `drizzle/` to `DATABASE_URL`.
 6. Create the first admin with the setup `curl` above, against the deployment URL.
 7. Give each person their login ID and password in person. The app never sends mail.
@@ -92,10 +93,21 @@ Hobby (free) limits that matter:
 
 A custom domain can be attached later in the Vercel project settings. No code change is required.
 
+## Grok (xAI) assistant
+
+An administrator opens **Assistant settings** in the side menu (`/admin/assistant`).
+
+- **xAI API key.** Paste a key from any xAI account (console.x.ai → API Keys). **Test this key** sends a one-line request and loads the models that key can use; **Save key** stores it encrypted with AES-256-GCM, keyed from `SESSION_SECRET`. Only the last 4 characters are ever shown. A saved key overrides `XAI_API_KEY`; remove it to fall back to the env var. If `SESSION_SECRET` changes, the saved key can no longer be decrypted and the page asks for it again.
+- **Model.** Defaults to `grok-4.7` (see https://docs.x.ai/docs/models). The list comes from the key's `/v1/models`; **Other…** accepts any model name.
+- **Who answers.** *Grok* answers in the app. *External sifra bot* keeps the old behaviour: `SIFRA_WEBHOOK_URL` is called and sifra replies through the bot API. With Grok selected but no key configured, the desk falls back to the webhook.
+- **Drafting instructions.** The system prompt. The default covers Indian court and agreement formats, BNS/BNSS/BSA with IPC/CrPC/Evidence Act equivalents, limitation, stamp duty, placeholders for missing facts, an "Assumptions and points to check" section, and a rule against invented citations. **Reset to default** restores it.
+
+How a reply works: the member's message is saved, then the browser calls `POST /api/chat/reply`, which streams NDJSON events (`thinking`, `delta`, `done`, `error`). The server sends the system prompt, the last 40 messages of that member's own thread (trimmed to fit), text pulled from attached PDF and DOCX files (cached in `chat_attachments.extracted_text`), and images attached to the message being answered. The reply is saved even if the browser disconnects. Errors are shown in plain words (key rejected, out of credits, rate limited, model unavailable) with a **Retry** button.
+
 ## Using the app
 
 1. Sign in at `/login`. You land on **Chat with OG sir**.
-2. The side menu is **Chat with OG sir**, **Admin** (administrators only), and **Sign out**.
+2. The side menu is **Chat with OG sir**, **People** and **Assistant settings** (administrators only), and **Sign out**.
 3. The chat is a private thread, not tied to a case. Each person sees only their own messages. While a reply is outstanding it checks every 2 seconds, and every 10 seconds when the thread is idle. A badge appears when OG sir has replied.
 4. Case filing stays available to the sifra bot API. The new-case form is not shown in the app.
 
